@@ -16,6 +16,7 @@
 #include "qapi/error.h"
 #include "system/nvmm.h"
 #include "qemu/error-report.h"
+#include "trace.h"
 
 struct qemu_machine {
     struct nvmm_capability cap;
@@ -65,37 +66,11 @@ static void
 nvmm_mem_callback(struct nvmm_mem *mem)
 {
 
-//    address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
-//                     val, req->size, rw);
-#if 0
-        trace_kvm_run_exit(cpu->cpu_index, run->exit_reason);
-        switch (run->exit_reason) {
-        case KVM_EXIT_IO:
-            /* Called outside BQL */
-            kvm_handle_io(run->io.port, attrs,
-                          (uint8_t *)run + run->io.data_offset,
-                          run->io.direction,
-                          run->io.size,
-                          run->io.count);
-            ret = 0;
-            break;
-        case KVM_EXIT_MMIO:
-            /* Called outside BQL */
-            address_space_rw(&address_space_memory,
-                             run->mmio.phys_addr, attrs,
-                             run->mmio.data,
-                             run->mmio.len,
-                             run->mmio.is_write);
-            ret = 0;
-            break;
-#endif
-//    cpu_physical_memory_rw(mem->gpa, mem->data, mem->size, mem->write);
-
-    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED; // { 0 };
+    trace_nvmm_memory_access(mem->vcpu->cpuid, mem->vcpu->state->sprs[NVMM_AARCH64_SPR_PC], mem->gpa, mem->size, mem->write);
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
 
     address_space_rw(&address_space_memory,
-                     mem->gpa,
-                     attrs,
+                     mem->gpa, attrs,
                      mem->data, mem->size, mem->write);
 
     /* Needed, otherwise infinite loop. */
@@ -197,13 +172,33 @@ nvmm_vcpu_exec(CPUState *cpu)
 {
     int ret, fatal;
 
-    while (1) {
+    trace_nvmm_cpu_exec();
+
+#if 0
+    if (cpu->halted) {
+        return EXCP_HLT;
+    }
+
+    bql_unlock();
+    cpu_exec_start(cpu);
+#endif
+
+    while (true) {
+
+#if 0
+        if (!(cpu->singlestep_enabled & SSTEP_NOIRQ) && hvf_inject_interrupts(cpu)) {
+            return EXCP_INTERRUPT;
+        }
+#endif
+        // XXXNH this is needed to exit QEMU
         if (cpu->exception_index >= EXCP_INTERRUPT) {
+            // Inject interrupts!!! or many it's in nvmm_vcpu_loop
             ret = cpu->exception_index;
             cpu->exception_index = -1;
             break;
         }
 
+        // XXXNH arch dependant loop
         fatal = nvmm_vcpu_loop(cpu);
 
         if (fatal) {
@@ -211,6 +206,10 @@ nvmm_vcpu_exec(CPUState *cpu)
             abort();
         }
     }
+#if 0
+    cpu_exec_end();
+    bql_lock();
+#endif
 
     return ret;
 }
@@ -222,6 +221,8 @@ nvmm_update_mapping(hwaddr start_pa, ram_addr_t size, uintptr_t hva,
     struct nvmm_machine *mach = get_nvmm_mach();
     int ret, prot;
 
+    trace_nvmm_mapping(start_pa, size, hva, add, rom, name);
+
     if (add) {
         prot = PROT_READ | PROT_EXEC;
         if (!rom) {
@@ -230,6 +231,8 @@ nvmm_update_mapping(hwaddr start_pa, ram_addr_t size, uintptr_t hva,
         ret = nvmm_gpa_map(mach, hva, start_pa, size, prot);
     } else {
         ret = nvmm_gpa_unmap(mach, hva, start_pa, size);
+        if (ret < 0 && errno == ESRCH)
+		return;
     }
 
     if (ret == -1) {
@@ -241,16 +244,25 @@ nvmm_update_mapping(hwaddr start_pa, ram_addr_t size, uintptr_t hva,
 }
 
 static void
-nvmm_process_section(MemoryRegionSection *section, int add)
+nvmm_process_section(MemoryRegionSection *section, bool add)
 {
     MemoryRegion *mr = section->mr;
     hwaddr start_pa = section->offset_within_address_space;
     ram_addr_t size = int128_get64(section->size);
+    bool writable = !mr->readonly && !mr->rom_device;
     unsigned int delta;
     uintptr_t hva;
 
-    if (!memory_region_is_ram(mr)) {
-        return;
+   if (!memory_region_is_ram(mr)) {
+        if (writable) {
+            return;
+        } else if (!memory_region_is_romd(mr)) {
+            /*
+             * If the memory device is not in romd_mode, then we actually want
+             * to remove the hvf memory slot so all accesses will trap.
+             */
+             add = false;
+        }
     }
 
     /* Adjust start_pa and size so that they are page-aligned. */
@@ -269,21 +281,22 @@ nvmm_process_section(MemoryRegionSection *section, int add)
     hva = (uintptr_t)memory_region_get_ram_ptr(mr) +
         section->offset_within_region + delta;
 
-    nvmm_update_mapping(start_pa, size, hva, add,
-        memory_region_is_rom(mr), mr->name);
+    bool rom = mr->readonly ||
+        (!memory_region_is_ram(mr) && memory_region_is_romd(mr));
+    nvmm_update_mapping(start_pa, size, hva, add, rom, mr->name);
 }
 
 static void
 nvmm_region_add(MemoryListener *listener, MemoryRegionSection *section)
 {
     memory_region_ref(section->mr);
-    nvmm_process_section(section, 1);
+    nvmm_process_section(section, /* add = */ true);
 }
 
 static void
 nvmm_region_del(MemoryListener *listener, MemoryRegionSection *section)
 {
-    nvmm_process_section(section, 0);
+    nvmm_process_section(section, /* add = */ false);
     memory_region_unref(section->mr);
 }
 
@@ -382,6 +395,12 @@ nvmm_accel_init(AccelState *as, MachineState *ms)
 
     memory_listener_register(&nvmm_memory_listener, &address_space_memory);
     ram_block_notifier_add(&nvmm_ram_notifier);
+
+    ret = nvmm_arch_init();
+    if (ret) {
+        error_report("NVMM: Architecture initialisation failed, ret=%d", ret);
+        return ret;
+    }
 
     printf("NetBSD Virtual Machine Monitor accelerator is operational\n");
     return 0;
