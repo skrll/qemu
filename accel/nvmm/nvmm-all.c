@@ -120,15 +120,13 @@ do_nvmm_cpu_synchronize_state(CPUState *cpu, run_on_cpu_data arg)
 static void
 do_nvmm_cpu_synchronize_post_reset(CPUState *cpu, run_on_cpu_data arg)
 {
-    nvmm_set_registers(cpu);
-    cpu->vcpu_dirty = false;
+    cpu->vcpu_dirty = true;
 }
 
 static void
 do_nvmm_cpu_synchronize_post_init(CPUState *cpu, run_on_cpu_data arg)
 {
-    nvmm_set_registers(cpu);
-    cpu->vcpu_dirty = false;
+    cpu->vcpu_dirty = true;
 }
 
 static void
